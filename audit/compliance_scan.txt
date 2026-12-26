@@ -1,0 +1,21 @@
+HARBOR COMPLIANCE SCAN REPORT
+=============================
+Target: /opt/clawhunt-build/orders/22915/nodenza_lsm_wal_perf_harbor
+Status: PASS
+Components Scanned: 11
+Blocked License Violations: 0
+Weak Copyleft Warnings: 0
+Unknown / Unresolved Licenses: 0
+Secret / PII Findings: 0
+Suppressed Synthetic PII Matches: 0
+
+[License Violations]
+  None
+
+[Secret & PII Findings]
+  None
+
+[Ecosystem Summary]
+  python: 2
+  repository: 2
+  rust: 7

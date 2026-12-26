@@ -1,0 +1,134 @@
+{
+  "components": [
+    {
+      "category": "permissive",
+      "ecosystem": "python",
+      "name": "pytest",
+      "raw_license": "MIT",
+      "source_file": "environment/requirements.txt",
+      "spdx": "MIT",
+      "version": "8.3.4"
+    },
+    {
+      "category": "permissive",
+      "ecosystem": "python",
+      "name": "PyYAML",
+      "raw_license": "MIT",
+      "source_file": "environment/requirements.txt",
+      "spdx": "MIT",
+      "version": "6.0.2"
+    },
+    {
+      "category": "permissive",
+      "ecosystem": "repository",
+      "name": "LICENSE",
+      "raw_license": "MIT",
+      "source_file": "LICENSE",
+      "spdx": "MIT",
+      "version": "root"
+    },
+    {
+      "category": "permissive",
+      "ecosystem": "repository",
+      "name": "LICENSE_AND_PROVENANCE.md",
+      "raw_license": "MIT",
+      "source_file": "LICENSE_AND_PROVENANCE.md",
+      "spdx": "MIT",
+      "version": "root"
+    },
+    {
+      "category": "permissive",
+      "ecosystem": "rust",
+      "name": "cfg-if",
+      "raw_license": "MIT OR Apache-2.0",
+      "source_file": "environment/workspace/Cargo.lock",
+      "spdx": "MIT OR Apache-2.0",
+      "version": "1.0.5"
+    },
+    {
+      "category": "permissive",
+      "ecosystem": "rust",
+      "name": "cfg-if",
+      "raw_license": "MIT OR Apache-2.0",
+      "source_file": "environment/workspace/vendor/cfg-if/Cargo.toml",
+      "spdx": "MIT OR Apache-2.0",
+      "version": "1.0.5"
+    },
+    {
+      "category": "permissive",
+      "ecosystem": "rust",
+      "name": "crc32fast",
+      "raw_license": "MIT OR Apache-2.0",
+      "source_file": "environment/workspace/Cargo.lock",
+      "spdx": "MIT OR Apache-2.0",
+      "version": "1.4.2"
+    },
+    {
+      "category": "permissive",
+      "ecosystem": "rust",
+      "name": "crc32fast",
+      "raw_license": "MIT OR Apache-2.0",
+      "source_file": "environment/workspace/vendor/crc32fast/Cargo.toml",
+      "spdx": "MIT OR Apache-2.0",
+      "version": "1.4.2"
+    },
+    {
+      "category": "permissive",
+      "ecosystem": "rust",
+      "name": "nodenza_lsm",
+      "raw_license": "MIT",
+      "source_file": "environment/workspace/Cargo.lock",
+      "spdx": "MIT",
+      "version": "0.1.0"
+    },
+    {
+      "category": "permissive",
+      "ecosystem": "rust",
+      "name": "nodenza_lsm",
+      "raw_license": "MIT",
+      "source_file": "environment/workspace/Cargo.toml",
+      "spdx": "MIT",
+      "version": "0.1.0"
+    },
+    {
+      "category": "permissive",
+      "ecosystem": "rust",
+      "name": "nodenza_lsm_eval_harness",
+      "raw_license": "MIT",
+      "source_file": "tests/harness/Cargo.toml",
+      "spdx": "MIT",
+      "version": "0.1.0"
+    }
+  ],
+  "license_violations": [],
+  "policy": {
+    "blocked_licenses": [
+      "GPL",
+      "AGPL",
+      "SSPL",
+      "unknown_copyleft",
+      "proprietary"
+    ],
+    "fail_on_weak_copyleft": true,
+    "strict_unknown": true
+  },
+  "schema_version": "1.0",
+  "secret_pii_findings": [],
+  "status": "PASS",
+  "summary": {
+    "blocked_license_count": 0,
+    "ecosystems": {
+      "python": 2,
+      "repository": 2,
+      "rust": 7
+    },
+    "secret_pii_finding_count": 0,
+    "suppressed_synthetic_pii_count": 0,
+    "total_components": 11,
+    "unknown_license_count": 0,
+    "weak_copyleft_count": 0
+  },
+  "suppressed_synthetic_pii": [],
+  "target": "/opt/clawhunt-build/orders/22915/nodenza_lsm_wal_perf_harbor",
+  "weak_copyleft_warnings": []
+}

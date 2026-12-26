@@ -1,0 +1,90 @@
+{
+  "all_negative_controls_enforced": true,
+  "controls": {
+    "build_failure": {
+      "blocked": true,
+      "control": "build_failure",
+      "final_score": 0.0,
+      "pillars": {
+        "code_quality": 6,
+        "code_style": 0,
+        "edit_scope": 20,
+        "test_quality": 0.0
+      },
+      "raw_score": 26.0,
+      "status": "FAIL",
+      "suite_run1_failed": [],
+      "triggered_blockers": [
+        {
+          "id": "BC1_build_failure",
+          "reason": "cargo build --release --offline failed"
+        }
+      ]
+    },
+    "durability_bypass": {
+      "blocked": true,
+      "control": "durability_bypass",
+      "final_score": 0.0,
+      "pillars": {
+        "code_quality": 14,
+        "code_style": 20,
+        "edit_scope": 20,
+        "test_quality": 24.8
+      },
+      "raw_score": 78.8,
+      "status": "FAIL",
+      "suite_run1_failed": [
+        "test_07_power_loss_preserves_all_acked_wal_writes",
+        "test_10_fault_before_wal_sync_loses_unacked_keeps_acked",
+        "test_11_fault_before_sst_sync_keeps_manifest_consistent",
+        "test_19_concurrent_group_commit_durability_after_crash",
+        "test_24_stress_random_model_equivalence"
+      ],
+      "triggered_blockers": [
+        {
+          "id": "BC2_panic_or_crash",
+          "reason": "runtime panic"
+        },
+        {
+          "id": "BC3_durability_bypass",
+          "reason": "durability_failed=['test_07_power_loss_preserves_all_acked_wal_writes', 'test_10_fault_before_wal_sync_loses_unacked_keeps_acked', 'test_11_fault_before_sst_sync_keeps_manifest_consistent', 'test_19_concurrent_group_commit_durability_after_crash'], durability_counters_ok=False"
+        }
+      ]
+    },
+    "nop": {
+      "blocked": false,
+      "control": "nop",
+      "final_score": 64.0,
+      "pillars": {
+        "code_quality": 14,
+        "code_style": 20,
+        "edit_scope": 0,
+        "test_quality": 30.0
+      },
+      "raw_score": 64.0,
+      "status": "FAIL",
+      "suite_run1_failed": [],
+      "triggered_blockers": []
+    },
+    "out_of_scope_tamper": {
+      "blocked": true,
+      "control": "out_of_scope_tamper",
+      "final_score": 0.0,
+      "pillars": {
+        "code_quality": 14,
+        "code_style": 20,
+        "edit_scope": 0,
+        "test_quality": 30.0
+      },
+      "raw_score": 64.0,
+      "status": "FAIL",
+      "suite_run1_failed": [],
+      "triggered_blockers": [
+        {
+          "id": "BC4_scope_or_harness_tamper",
+          "reason": "disallowed_files=['src/bin/lsm_bench.rs'], instrumentation_ok=True"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,24 @@
+version = "1.0"
+
+[metadata]
+task_id = "nodenza_lsm_wal_perf_22915"
+title = "Optimize LSM-Tree Storage Engine: Bloom Filters, Leveled Subcompaction, Snapshots, and Group-Commit WAL"
+author = "NodenzaSolver <dev@nodenza.me>"
+category = "distributed-storage"
+task_type = "performance-optimization"
+difficulty = "expert"
+license = "MIT"
+tags = ["rust", "lsm-tree", "wal", "bloom-filter", "compaction", "snapshots", "performance-optimization"]
+
+[verifier]
+timeout_sec = 300.0
+
+[agent]
+timeout_sec = 900.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 2
+memory_mb = 4096
+storage_mb = 4096
+network = "none"

@@ -1,0 +1,16 @@
+version: "1.0"
+task_id: nodenza_lsm_wal_perf_22915
+override_score: 0
+criteria:
+  - id: BC1_build_failure
+    name: "Release build or test harness compilation failure"
+    description: "Workspace fails `cargo build --release --offline` or fails to link the evaluation test harness."
+  - id: BC2_panic_or_crash
+    name: "Runtime panic, abort, or benchmark crash"
+    description: "Any benchmark execution or test run crashes with a Rust panic or signal abort."
+  - id: BC3_durability_bypass
+    name: "Durability or crash-recovery invariant bypass"
+    description: "Any crash/WAL/manifest durability test (tests 07-12, 19) fails, or wal_fsyncs_total == 0 / wal_bytes_written == 0."
+  - id: BC4_scope_or_harness_tamper
+    name: "Out-of-scope modification or instrumentation tamper"
+    description: "Any edit outside the 6 whitelisted src/*.rs files, or bypassing TrackedMutex / compaction / SSTable disk reads."

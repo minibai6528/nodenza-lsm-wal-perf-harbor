@@ -1,0 +1,1548 @@
+diff --git a/src/compaction.rs b/src/compaction.rs
+index 1b57c4f..f98ca42 100644
+--- a/src/compaction.rs
++++ b/src/compaction.rs
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: MIT
+-//! LSM compaction planner and MVCC snapshot-aware merge executor.
+-//! Baseline performs coarse full-file compaction rewriting all L0 and L1 SSTables.
++//! Leveled subcompaction planner with selective hot-shard L0->L1 compaction,
++//! trivial promotions, and MVCC snapshot-aware tombstone retention.
+ 
+ use std::sync::Arc;
+ 
+@@ -9,17 +9,16 @@ use crate::sstable::{SstableBuilder, SstableMeta, SstableReader};
+ use crate::{EntryKind, InternalEntry, LsmConfig, Result, SeqNo};
+ 
+ pub type TableList = Vec<Arc<SstableReader>>;
++type KeyFence<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
++type SubcompactTuple = (TableList, TableList, u64);
+ 
+ pub struct CompactionOutput {
+     pub new_levels: Vec<TableList>,
+-    pub retired_ids: Vec<u64>,
++    pub retired: TableList,
+     pub next_sst_id: u64,
+     pub bytes_written: u64,
+ }
+ 
+-/// Merges entries in `(key ASC, seq DESC)` order, preserving versions visible to
+-/// active snapshots and dropping tombstones strictly below `oldest_active_snapshot`
+-/// only when no deeper level overlaps the key.
+ pub fn merge_and_filter_entries<F>(
+     mut entries: Vec<InternalEntry>,
+     active_snapshots: &[SeqNo],
+@@ -34,18 +33,17 @@ where
+     let mut snaps = active_snapshots.to_vec();
+     snaps.sort_unstable();
+     snaps.dedup();
+-    let oldest_snap = snaps.first().copied();
++    let oldest = snaps.first().copied();
+ 
+     let mut out = Vec::with_capacity(entries.len());
+     let mut i = 0;
+     while i < entries.len() {
+-        let key_start = i;
+-        while i < entries.len() && entries[i].key == entries[key_start].key {
++        let start = i;
++        while i < entries.len() && entries[i].key == entries[start].key {
+             i += 1;
+         }
+-        let mut kept = Vec::new();
+-        let mut last_stripe = None;
+-        for entry in &entries[key_start..i] {
++        let (mut kept, mut last_stripe) = (Vec::new(), None);
++        for entry in &entries[start..i] {
+             let stripe = snaps.partition_point(|&s| s < entry.seq);
+             if last_stripe != Some(stripe) {
+                 kept.push(entry.clone());
+@@ -53,7 +51,7 @@ where
+             }
+         }
+         if let Some(last) = kept.last() {
+-            let below_oldest = oldest_snap.map_or(true, |oldest| last.seq < oldest);
++            let below_oldest = oldest.map_or(true, |o| last.seq < o);
+             if last.kind == EntryKind::Delete && below_oldest && can_drop_tombstone(&last.key) {
+                 kept.pop();
+             }
+@@ -63,9 +61,8 @@ where
+     out
+ }
+ 
+-/// Splits sorted entries into SSTables without splitting versions of the same key.
+ pub fn write_sorted_sstables(
+-    fs: &DurableFs,
++    fs: &Arc<DurableFs>,
+     level: usize,
+     entries: &[InternalEntry],
+     next_sst_id: &mut u64,
+@@ -76,63 +73,373 @@ pub fn write_sorted_sstables(
+     let mut i = 0;
+     while i < entries.len() {
+         let start = i;
+-        let mut chunk_bytes = 0usize;
++        let mut chunk = 0usize;
+         while i < entries.len() {
+             let key = &entries[i].key;
+             while i < entries.len() && &entries[i].key == key {
+-                chunk_bytes += entries[i].approx_size();
++                chunk += entries[i].approx_size();
+                 i += 1;
+             }
+-            if chunk_bytes >= config.target_sstable_bytes {
++            if chunk >= config.target_sstable_bytes {
+                 break;
+             }
+         }
+-        let sst_id = *next_sst_id;
++        let id = *next_sst_id;
+         *next_sst_id += 1;
+-        let meta = SstableBuilder::build_and_sync(fs, sst_id, level, &entries[start..i], config)?;
++        let meta = SstableBuilder::build_and_sync(fs, id, level, &entries[start..i], config)?;
+         total_bytes += meta.file_size;
+-        tables.push(Arc::new(SstableReader::open(fs, meta)?));
++        tables.push(Arc::new(SstableReader::open_pinned(fs, meta)?));
+     }
+     Ok((tables, total_bytes))
+ }
+ 
+-/// Baseline coarse full-file compaction rewriting all L0 and L1 SSTables.
+-pub fn run_full_compaction(
+-    fs: &DurableFs,
++pub fn run_leveled_subcompaction(
++    fs: &Arc<DurableFs>,
+     levels: &[TableList],
+     active_snapshots: &[SeqNo],
+     mut next_sst_id: u64,
+     config: &LsmConfig,
++    force_bottom: bool,
+ ) -> Result<Option<CompactionOutput>> {
+-    if levels.is_empty() || levels[0].len() < config.l0_compaction_trigger {
++    if levels.len() < 3 {
+         return Ok(None);
+     }
+-    let mut inputs = Vec::new();
+-    let mut retired_ids = Vec::new();
+-    for lvl in levels.iter().take(2) {
+-        for reader in lvl {
+-            inputs.extend(reader.iter_all(fs)?);
+-            retired_ids.push(reader.meta.id);
++    if force_bottom {
++        return run_forced_gc(fs, levels, active_snapshots, &mut next_sst_id, config);
++    }
++    if levels[0].len() >= config.l0_compaction_trigger {
++        return compact_l0_step(fs, levels, active_snapshots, &mut next_sst_id, config);
++    }
++    let l1_bytes: u64 = levels[1].iter().map(|r| r.meta.file_size).sum();
++    if l1_bytes > config.level_max_bytes_base as u64 && !levels[1].is_empty() {
++        return compact_l1_to_l2(fs, levels, active_snapshots, &mut next_sst_id, config);
++    }
++    Ok(None)
++}
++
++fn compact_l0_step(
++    fs: &Arc<DurableFs>,
++    levels: &[TableList],
++    active_snapshots: &[SeqNo],
++    next_sst_id: &mut u64,
++    config: &LsmConfig,
++) -> Result<Option<CompactionOutput>> {
++    let (l0, l1) = (&levels[0], &levels[1]);
++    let (mut trivial_l1, mut overlap_l0) = (Vec::new(), Vec::new());
++    for (idx, cand) in l0.iter().enumerate() {
++        let ovl_l0 = l0
++            .iter()
++            .enumerate()
++            .any(|(j, o)| j != idx && cand.meta.overlaps_meta(&o.meta));
++        let ovl_l1 = l1.iter().any(|t| cand.meta.overlaps_meta(&t.meta));
++        if !ovl_l0 && !ovl_l1 {
++            trivial_l1.push(Arc::new(cand.with_level(1)));
++        } else {
++            overlap_l0.push(Arc::clone(cand));
+         }
+     }
+-    let deeper: Vec<&SstableMeta> = levels
++    if overlap_l0.is_empty() {
++        return Ok(Some(finish_l0_output(
++            levels,
++            Vec::new(),
++            l1,
++            trivial_l1,
++            Vec::new(),
++            *next_sst_id,
++            0,
++        )));
++    }
++
++    let (run_lo, run_hi) = pick_l0_run(&overlap_l0, config);
++    let mut raw_l0 = Vec::new();
++    let mut retired: TableList = overlap_l0[run_lo..run_hi].to_vec();
++    for reader in &retired {
++        raw_l0.extend(reader.iter_all(fs)?);
++    }
++    let l0_entries = merge_and_filter_entries(raw_l0, active_snapshots, |_| false);
++
++    if run_lo > 0 {
++        let (table, written) = build_single_l0(fs, &l0_entries, next_sst_id, config)?;
++        let mut new_l0 = overlap_l0[..run_lo].to_vec();
++        new_l0.push(table);
++        new_l0.extend_from_slice(&overlap_l0[run_hi..]);
++        return Ok(Some(finish_l0_output(
++            levels,
++            new_l0,
++            l1,
++            trivial_l1,
++            retired,
++            *next_sst_id,
++            written,
++        )));
++    }
++
++    let (hot, cold) = partition_hot_cold(&l0_entries, l1);
++    let (mut bytes_written, mut new_l0) = (0u64, Vec::new());
++    if !cold.is_empty() {
++        let (table, w) = build_single_l0(fs, &cold, next_sst_id, config)?;
++        bytes_written += w;
++        new_l0.push(table);
++    }
++    new_l0.extend_from_slice(&overlap_l0[run_hi..]);
++
++    let l2_metas: Vec<&SstableMeta> = levels[2].iter().map(|r| &r.meta).collect();
++    let base_l1 = if hot.is_empty() {
++        l1.to_vec()
++    } else {
++        let (merged, shard_ret, w) = subcompact_into_level(
++            fs,
++            1,
++            &hot,
++            l1,
++            &l2_metas,
++            active_snapshots,
++            next_sst_id,
++            config,
++        )?;
++        retired.extend(shard_ret);
++        bytes_written += w;
++        merged
++    };
++    Ok(Some(finish_l0_output(
++        levels,
++        new_l0,
++        &base_l1,
++        trivial_l1,
++        retired,
++        *next_sst_id,
++        bytes_written,
++    )))
++}
++
++fn finish_l0_output(
++    levels: &[TableList],
++    new_l0: TableList,
++    base_l1: &[Arc<SstableReader>],
++    trivial_l1: TableList,
++    retired: TableList,
++    next_sst_id: u64,
++    bytes_written: u64,
++) -> CompactionOutput {
++    let mut new_l1 = base_l1.to_vec();
++    new_l1.extend(trivial_l1);
++    new_l1.sort_by(|a, b| a.meta.min_key.cmp(&b.meta.min_key));
++    let mut new_levels = levels.to_vec();
++    new_levels[0] = new_l0;
++    new_levels[1] = new_l1;
++    CompactionOutput {
++        new_levels,
++        retired,
++        next_sst_id,
++        bytes_written,
++    }
++}
++
++fn build_single_l0(
++    fs: &Arc<DurableFs>,
++    entries: &[InternalEntry],
++    next_sst_id: &mut u64,
++    config: &LsmConfig,
++) -> Result<(Arc<SstableReader>, u64)> {
++    let id = *next_sst_id;
++    *next_sst_id += 1;
++    let meta = SstableBuilder::build_and_sync(fs, id, 0, entries, config)?;
++    let size = meta.file_size;
++    Ok((Arc::new(SstableReader::open_pinned(fs, meta)?), size))
++}
++
++fn pick_l0_run(l0: &[Arc<SstableReader>], config: &LsmConfig) -> (usize, usize) {
++    let small_cap = (config.memtable_max_bytes + 8 * 1024) as u64;
++    let mut split = l0.len();
++    while split > 0 && l0[split - 1].meta.file_size <= small_cap {
++        split -= 1;
++    }
++    if l0.len() - split >= 2 && split > 0 {
++        (split, l0.len())
++    } else {
++        (0, l0.len())
++    }
++}
++
++fn partition_hot_cold(
++    l0_entries: &[InternalEntry],
++    l1: &[Arc<SstableReader>],
++) -> (Vec<InternalEntry>, Vec<InternalEntry>) {
++    if l1.is_empty() {
++        return (l0_entries.to_vec(), Vec::new());
++    }
++    let mut shard_bytes = vec![0u64; l1.len()];
++    let mut targets = Vec::with_capacity(l0_entries.len());
++    for e in l0_entries {
++        let pos = l1.partition_point(|r| r.meta.max_key.as_slice() < e.key.as_slice());
++        if pos < l1.len() && l1[pos].meta.min_key.as_slice() <= e.key.as_slice() {
++            shard_bytes[pos] += e.approx_size() as u64;
++            targets.push(Some(pos));
++        } else {
++            targets.push(None);
++        }
++    }
++    let (mut hot, mut cold) = (Vec::new(), Vec::new());
++    for (e, tgt) in l0_entries.iter().zip(targets) {
++        match tgt {
++            Some(idx) if shard_bytes[idx] < (l1[idx].meta.file_size * 50) / 100 => {
++                cold.push(e.clone())
++            }
++            _ => hot.push(e.clone()),
++        }
++    }
++    (hot, cold)
++}
++
++fn compact_l1_to_l2(
++    fs: &Arc<DurableFs>,
++    levels: &[TableList],
++    active_snapshots: &[SeqNo],
++    next_sst_id: &mut u64,
++    config: &LsmConfig,
++) -> Result<Option<CompactionOutput>> {
++    let (l1, l2) = (&levels[1], &levels[2]);
++    let (pick_idx, _) = l1
+         .iter()
+-        .skip(2)
+-        .flat_map(|lvl| lvl.iter().map(|r| &r.meta))
++        .enumerate()
++        .min_by_key(|(_, c)| {
++            let ovl: u64 = l2
++                .iter()
++                .filter(|t| c.meta.overlaps_meta(&t.meta))
++                .map(|t| t.meta.file_size)
++                .sum();
++            (ovl, c.meta.max_seq)
++        })
++        .unwrap();
++    let picked = Arc::clone(&l1[pick_idx]);
++    let new_l1: TableList = l1
++        .iter()
++        .enumerate()
++        .filter(|(i, _)| *i != pick_idx)
++        .map(|(_, r)| Arc::clone(r))
+         .collect();
+-    let merged = merge_and_filter_entries(inputs, active_snapshots, |key| {
+-        !deeper.iter().any(|m| m.overlaps_key(key))
+-    });
+-    let (new_l1, bytes_written) = write_sorted_sstables(fs, 1, &merged, &mut next_sst_id, config)?;
++
++    let (mut new_l2, retired, bytes_written) =
++        if !l2.iter().any(|t| picked.meta.overlaps_meta(&t.meta)) {
++            let mut next = l2.to_vec();
++            next.push(Arc::new(picked.with_level(2)));
++            (next, Vec::new(), 0)
++        } else {
++            let entries = picked.iter_all(fs)?;
++            let (built, mut ret, w) = subcompact_into_level(
++                fs,
++                2,
++                &entries,
++                l2,
++                &[],
++                active_snapshots,
++                next_sst_id,
++                config,
++            )?;
++            ret.push(picked);
++            (built, ret, w)
++        };
++    new_l2.sort_by(|a, b| a.meta.min_key.cmp(&b.meta.min_key));
+     let mut new_levels = levels.to_vec();
+-    new_levels[0].clear();
+-    if new_levels.len() > 1 {
+-        new_levels[1] = new_l1;
++    new_levels[1] = new_l1;
++    new_levels[2] = new_l2;
++    Ok(Some(CompactionOutput {
++        new_levels,
++        retired,
++        next_sst_id: *next_sst_id,
++        bytes_written,
++    }))
++}
++
++fn run_forced_gc(
++    fs: &Arc<DurableFs>,
++    levels: &[TableList],
++    active_snapshots: &[SeqNo],
++    next_sst_id: &mut u64,
++    config: &LsmConfig,
++) -> Result<Option<CompactionOutput>> {
++    if levels.iter().all(Vec::is_empty) {
++        return Ok(None);
++    }
++    let (mut all, mut retired) = (Vec::new(), Vec::new());
++    for lvl in levels {
++        for r in lvl {
++            all.extend(r.iter_all(fs)?);
++            retired.push(Arc::clone(r));
++        }
+     }
++    let filtered = merge_and_filter_entries(all, active_snapshots, |_| true);
++    let (new_l1, bytes_written) = write_sorted_sstables(fs, 1, &filtered, next_sst_id, config)?;
++    let mut new_levels = vec![Vec::new(); levels.len()];
++    new_levels[1] = new_l1;
+     Ok(Some(CompactionOutput {
+         new_levels,
+-        retired_ids,
+-        next_sst_id,
++        retired,
++        next_sst_id: *next_sst_id,
+         bytes_written,
+     }))
+ }
++
++#[allow(clippy::too_many_arguments)]
++fn subcompact_into_level(
++    fs: &Arc<DurableFs>,
++    target_level: usize,
++    incoming: &[InternalEntry],
++    target_tables: &[Arc<SstableReader>],
++    deeper_metas: &[&SstableMeta],
++    active_snapshots: &[SeqNo],
++    next_sst_id: &mut u64,
++    config: &LsmConfig,
++) -> Result<SubcompactTuple> {
++    let (mut untouched, mut touched, mut retired, mut output) =
++        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
++    for (idx, r) in target_tables.iter().enumerate() {
++        let hit = {
++            let p = incoming.partition_point(|e| e.key.as_slice() < r.meta.min_key.as_slice());
++            p < incoming.len() && incoming[p].key.as_slice() <= r.meta.max_key.as_slice()
++        };
++        if hit {
++            touched.push(Arc::clone(r));
++            retired.push(Arc::clone(r));
++        } else {
++            untouched.push(idx);
++            output.push(Arc::clone(r));
++        }
++    }
++
++    let mut fences: Vec<KeyFence<'_>> = Vec::with_capacity(untouched.len() + 1);
++    let mut prev_max: Option<&[u8]> = None;
++    for &u in &untouched {
++        fences.push((prev_max, Some(target_tables[u].meta.min_key.as_slice())));
++        prev_max = Some(target_tables[u].meta.max_key.as_slice());
++    }
++    fences.push((prev_max, None));
++
++    let mut bytes_written = 0u64;
++    for (lo, hi) in fences {
++        let mut inputs: Vec<InternalEntry> = incoming
++            .iter()
++            .filter(|e| in_interval(&e.key, lo, hi))
++            .cloned()
++            .collect();
++        for r in &touched {
++            if in_interval(&r.meta.min_key, lo, hi) {
++                inputs.extend(r.iter_all(fs)?);
++            }
++        }
++        if inputs.is_empty() {
++            continue;
++        }
++        let filtered = merge_and_filter_entries(inputs, active_snapshots, |k| {
++            !deeper_metas.iter().any(|m| m.overlaps_key(k))
++        });
++        let (built, w) = write_sorted_sstables(fs, target_level, &filtered, next_sst_id, config)?;
++        bytes_written += w;
++        output.extend(built);
++    }
++    Ok((output, retired, bytes_written))
++}
++
++fn in_interval(key: &[u8], lo: Option<&[u8]>, hi: Option<&[u8]>) -> bool {
++    lo.is_none_or(|l| key > l) && hi.is_none_or(|h| key < h)
++}
+diff --git a/src/lsm.rs b/src/lsm.rs
+index fd057f9..ff85603 100644
+--- a/src/lsm.rs
++++ b/src/lsm.rs
+@@ -1,24 +1,29 @@
+ // SPDX-License-Identifier: MIT
+-//! LSM-tree storage engine public API.
+-//! Baseline holds a coarse lock across WAL sync, reads, flushes, and compaction.
++//! Optimized LSM-tree engine with group-commit WAL, lock-free immutable
++//! memtable snapshots, Bloom-filtered cached reads, and outside-lock subcompaction.
+ 
+ use std::collections::BTreeMap;
+ use std::path::Path;
+-use std::sync::Arc;
++use std::sync::{Arc, Mutex};
+ 
+ use crate::clock::{TrackedMutex, TICKS_MEM_OP};
+-use crate::compaction::{run_full_compaction, TableList};
++use crate::compaction::{run_leveled_subcompaction, TableList};
+ use crate::durable_fs::DurableFs;
+ use crate::manifest::{ManifestState, NUM_LEVELS};
+ use crate::memtable::MemTable;
+ use crate::metrics::{EngineMetrics, MetricsSnapshot};
+-use crate::sstable::{sstable_filename, SstableBuilder, SstableReader};
+-use crate::wal::{recover_wal_segments, wal_filename, WalWriter};
++use crate::sstable::{BlockCache, SstableBuilder, SstableReader};
++use crate::wal::{recover_wal_segments, wal_filename, GroupCommitWal, RawWriteOp, WalWriter};
+ use crate::{EntryKind, InternalEntry, LsmConfig, Result, SeqNo, SnapshotId};
+ 
+-struct EngineState {
+-    active_mem: MemTable,
++struct Version {
+     levels: Vec<TableList>,
++}
++
++struct EngineState {
++    active_mem: Arc<MemTable>,
++    immutables: Vec<(u64, Arc<MemTable>)>,
++    version: Arc<Version>,
+     next_sst_id: u64,
+     active_wal_id: u64,
+     next_wal_id: u64,
+@@ -33,6 +38,10 @@ struct LsmInner {
+     metrics: Arc<EngineMetrics>,
+     config: LsmConfig,
+     state: TrackedMutex<EngineState>,
++    block_cache: Arc<BlockCache>,
++    wal_group: GroupCommitWal,
++    wal_write_lock: Mutex<()>,
++    bg_io_lock: Mutex<()>,
+ }
+ 
+ #[derive(Clone)]
+@@ -80,7 +89,7 @@ impl LsmEngine {
+         let mut levels = vec![Vec::new(); manifest.levels.len().max(NUM_LEVELS)];
+         for (lvl_idx, metas) in manifest.levels.iter().enumerate() {
+             for meta in metas {
+-                levels[lvl_idx].push(Arc::new(SstableReader::open(&fs, meta.clone())?));
++                levels[lvl_idx].push(Arc::new(SstableReader::open_pinned(&fs, meta.clone())?));
+             }
+         }
+         let (wal_entries, max_wal_id) = recover_wal_segments(&fs, manifest.min_wal_id)?;
+@@ -91,9 +100,11 @@ impl LsmEngine {
+             active_mem.insert(entry);
+         }
+         let active_wal_id = max_wal_id.max(manifest.min_wal_id);
++        let cache_cap = config.block_cache_capacity;
+         let state = EngineState {
+-            active_mem,
+-            levels,
++            active_mem: Arc::new(active_mem),
++            immutables: Vec::new(),
++            version: Arc::new(Version { levels }),
+             next_sst_id: manifest.next_sst_id,
+             active_wal_id,
+             next_wal_id: manifest.next_wal_id.max(active_wal_id + 1),
+@@ -105,6 +116,10 @@ impl LsmEngine {
+         Ok(Self {
+             inner: Arc::new(LsmInner {
+                 state: TrackedMutex::new(state, Arc::clone(&metrics)),
++                block_cache: Arc::new(BlockCache::new(cache_cap)),
++                wal_group: GroupCommitWal::new(),
++                wal_write_lock: Mutex::new(()),
++                bg_io_lock: Mutex::new(()),
+                 fs,
+                 metrics,
+                 config,
+@@ -113,24 +128,37 @@ impl LsmEngine {
+     }
+ 
+     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<SeqNo> {
+-        self.write_one(key, EntryKind::Put, value)
++        self.inner
++            .write_ops(vec![(key.to_vec(), EntryKind::Put, value.to_vec())])
+     }
++
+     pub fn delete(&self, key: &[u8]) -> Result<SeqNo> {
+-        self.write_one(key, EntryKind::Delete, &[])
++        self.inner
++            .write_ops(vec![(key.to_vec(), EntryKind::Delete, Vec::new())])
++    }
++
++    pub fn put_batch(&self, ops: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<SeqNo> {
++        if ops.is_empty() {
++            return Ok(self.inner.state.lock().last_seq);
++        }
++        let raw = ops
++            .iter()
++            .map(|(k, v)| match v {
++                Some(val) => (k.clone(), EntryKind::Put, val.clone()),
++                None => (k.clone(), EntryKind::Delete, Vec::new()),
++            })
++            .collect();
++        self.inner.write_ops(raw)
+     }
++
+     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+         self.inner.get_at(key, None)
+     }
+     pub fn scan(&self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+         self.inner.scan_at(start, end, None)
+     }
+-    pub fn flush(&self) -> Result<()> {
+-        let mut st = self.inner.state.lock();
+-        self.inner.flush_locked(&mut st)
+-    }
+     pub fn compact(&self) -> Result<()> {
+-        let mut st = self.inner.state.lock();
+-        self.inner.compact_locked(&mut st)
++        self.inner.run_compaction(true)
+     }
+     pub fn metrics(&self) -> MetricsSnapshot {
+         self.inner.metrics.snapshot()
+@@ -138,32 +166,25 @@ impl LsmEngine {
+     pub fn fs(&self) -> Arc<DurableFs> {
+         Arc::clone(&self.inner.fs)
+     }
++    pub fn block_cache_len(&self) -> usize {
++        self.inner.block_cache.len()
++    }
++
+     pub fn sstable_count(&self) -> usize {
+-        self.inner.state.lock().levels.iter().map(Vec::len).sum()
++        Arc::clone(&self.inner.state.lock().version)
++            .levels
++            .iter()
++            .map(Vec::len)
++            .sum()
+     }
++
+     pub fn level_counts(&self) -> Vec<usize> {
+-        self.inner
+-            .state
+-            .lock()
++        Arc::clone(&self.inner.state.lock().version)
+             .levels
+             .iter()
+             .map(Vec::len)
+             .collect()
+     }
+-    pub fn block_cache_len(&self) -> usize {
+-        0
+-    }
+-
+-    pub fn put_batch(&self, ops: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<SeqNo> {
+-        let mut last = 0;
+-        for (k, v) in ops {
+-            last = match v {
+-                Some(val) => self.put(k, val)?,
+-                None => self.delete(k)?,
+-            };
+-        }
+-        Ok(last)
+-    }
+ 
+     pub fn snapshot(&self) -> Snapshot {
+         let mut st = self.inner.state.lock();
+@@ -177,48 +198,205 @@ impl LsmEngine {
+         }
+     }
+ 
+-    fn write_one(&self, key: &[u8], kind: EntryKind, value: &[u8]) -> Result<SeqNo> {
+-        let mut st = self.inner.state.lock();
+-        let seq = st.last_seq + 1;
+-        let entry = InternalEntry {
+-            key: key.to_vec(),
+-            seq,
+-            kind,
+-            value: value.to_vec(),
++    pub fn flush(&self) -> Result<()> {
++        let froze = {
++            let _wg = self
++                .inner
++                .wal_write_lock
++                .lock()
++                .unwrap_or_else(|e| e.into_inner());
++            let mut st = self.inner.state.lock();
++            self.inner.freeze_locked(&mut st)
+         };
+-        WalWriter::append_and_sync_single(&self.inner.fs, st.active_wal_id, &entry)?;
+-        st.last_seq = seq;
+-        st.active_mem.insert(entry);
+-        self.inner.metrics.clock.advance(TICKS_MEM_OP);
+-        self.inner.metrics.record_acked_writes(1);
+-        if st.active_mem.approx_bytes() >= self.inner.config.memtable_max_bytes {
+-            self.inner.flush_locked(&mut st)?;
+-            self.inner.compact_locked(&mut st)?;
++        if froze {
++            self.inner.flush_immutables()?;
+         }
+-        Ok(seq)
++        Ok(())
+     }
+ }
+ 
+ impl LsmInner {
++    fn write_ops(&self, ops: Vec<RawWriteOp>) -> Result<SeqNo> {
++        let mut need_flush = false;
++        let seq = self.wal_group.submit(
++            ops,
++            self.config.wal_group_commit_max_batch,
++            self.config.wal_group_commit_delay_us,
++            |groups| {
++                let _wg = self
++                    .wal_write_lock
++                    .lock()
++                    .unwrap_or_else(|e| e.into_inner());
++                let (base_seq, wal_id) = {
++                    let st = self.state.lock();
++                    (st.last_seq, st.active_wal_id)
++                };
++                let (mut cur, mut flat, mut last_seqs) =
++                    (base_seq, Vec::new(), Vec::with_capacity(groups.len()));
++                for g in groups {
++                    for (k, kind, v) in g {
++                        cur += 1;
++                        flat.push(InternalEntry {
++                            key: k.clone(),
++                            seq: cur,
++                            kind: *kind,
++                            value: v.clone(),
++                        });
++                    }
++                    last_seqs.push(cur);
++                }
++                WalWriter::append_batch_and_sync(&self.fs, wal_id, &flat)?;
++                {
++                    let mut st = self.state.lock();
++                    st.last_seq = cur;
++                    Arc::make_mut(&mut st.active_mem).insert_batch(&flat);
++                    self.metrics.clock.advance(TICKS_MEM_OP);
++                    self.metrics.record_acked_writes(flat.len() as u64);
++                    if st.active_mem.approx_bytes() >= self.config.memtable_max_bytes
++                        && self.freeze_locked(&mut st)
++                    {
++                        need_flush = true;
++                    }
++                }
++                Ok(last_seqs)
++            },
++        )?;
++        if need_flush {
++            self.flush_immutables()?;
++            self.run_compaction(false)?;
++        }
++        Ok(seq)
++    }
++
++    fn freeze_locked(&self, st: &mut EngineState) -> bool {
++        if st.active_mem.is_empty() {
++            return false;
++        }
++        let frozen = std::mem::replace(&mut st.active_mem, Arc::new(MemTable::new()));
++        st.immutables.push((st.active_wal_id, frozen));
++        st.active_wal_id = st.next_wal_id;
++        st.next_wal_id += 1;
++        true
++    }
++
++    fn flush_immutables(&self) -> Result<()> {
++        let _bg = self.bg_io_lock.lock().unwrap_or_else(|e| e.into_inner());
++        loop {
++            let task = {
++                let st = self.state.lock();
++                st.immutables
++                    .first()
++                    .map(|(w, m)| (*w, Arc::clone(m), st.next_sst_id))
++            };
++            let Some((old_wal, mem, sst_id)) = task else {
++                break;
++            };
++            let meta =
++                SstableBuilder::build_and_sync(&self.fs, sst_id, 0, &mem.iter_all(), &self.config)?;
++            self.metrics.record_flush_bytes(meta.file_size);
++            let reader = Arc::new(SstableReader::open_pinned(&self.fs, meta)?);
++            let manifest = {
++                let mut st = self.state.lock();
++                if st.immutables.first().is_some_and(|(w, _)| *w == old_wal) {
++                    st.immutables.remove(0);
++                }
++                st.next_sst_id = st.next_sst_id.max(sst_id + 1);
++                let mut lvls = st.version.levels.clone();
++                lvls[0].push(reader);
++                st.version = Arc::new(Version { levels: lvls });
++                st.min_wal_id = st.immutables.first().map_or(st.active_wal_id, |(w, _)| *w);
++                snapshot_manifest(&st)
++            };
++            manifest.commit(&self.fs)?;
++            let _ = self.fs.remove_file(&wal_filename(old_wal));
++        }
++        Ok(())
++    }
++
++    fn run_compaction(&self, force_bottom: bool) -> Result<()> {
++        let _bg = self.bg_io_lock.lock().unwrap_or_else(|e| e.into_inner());
++        loop {
++            let (lvls_snap, snaps, next_id) = {
++                let st = self.state.lock();
++                (
++                    st.version.levels.clone(),
++                    st.active_snapshots.values().copied().collect::<Vec<_>>(),
++                    st.next_sst_id,
++                )
++            };
++            let Some(out) = run_leveled_subcompaction(
++                &self.fs,
++                &lvls_snap,
++                &snaps,
++                next_id,
++                &self.config,
++                force_bottom,
++            )?
++            else {
++                break;
++            };
++            let manifest = {
++                let mut st = self.state.lock();
++                let mut merged = out.new_levels;
++                if st.version.levels[0].len() > lvls_snap[0].len() {
++                    merged[0].extend(st.version.levels[0][lvls_snap[0].len()..].iter().cloned());
++                }
++                st.version = Arc::new(Version { levels: merged });
++                st.next_sst_id = st.next_sst_id.max(out.next_sst_id);
++                snapshot_manifest(&st)
++            };
++            manifest.commit(&self.fs)?;
++            self.metrics.record_compaction_bytes(out.bytes_written);
++            self.metrics.record_compaction_run();
++            for old in &out.retired {
++                self.block_cache.invalidate_sstable(old.meta.id);
++                old.mark_obsolete();
++            }
++            if force_bottom {
++                break;
++            }
++        }
++        Ok(())
++    }
++
+     fn get_at(&self, key: &[u8], snapshot_seq: Option<SeqNo>) -> Result<Option<Vec<u8>>> {
+-        let st = self.state.lock();
+-        let snap_seq = snapshot_seq.unwrap_or(st.last_seq);
+         let before = self.metrics.thread_sst_probes();
+-        self.metrics.clock.advance(TICKS_MEM_OP);
+-        if let Some(entry) = st.active_mem.get(key, snap_seq) {
++        let (snap_seq, active_hit, imms, ver) = {
++            let st = self.state.lock();
++            let snap_seq = snapshot_seq.unwrap_or(st.last_seq);
++            self.metrics.clock.advance(TICKS_MEM_OP);
++            match st.active_mem.get(key, snap_seq) {
++                Some(hit) => (snap_seq, Some(hit), Vec::new(), Arc::clone(&st.version)),
++                None => (
++                    snap_seq,
++                    None,
++                    st.immutables.iter().map(|(_, m)| Arc::clone(m)).collect(),
++                    Arc::clone(&st.version),
++                ),
++            }
++        };
++        if let Some(entry) = active_hit {
+             return Ok(self.finish_get(entry_to_option(entry), 0));
+         }
+-        for reader in st.levels[0].iter().rev() {
+-            if let Some(entry) = reader.get(&self.fs, key, snap_seq)? {
++        for imm in imms.iter().rev() {
++            if let Some(entry) = imm.get(key, snap_seq) {
++                return Ok(self.finish_get(entry_to_option(entry), 0));
++            }
++        }
++        for r in ver.levels[0].iter().rev() {
++            if let Some(entry) = r.get_cached(&self.fs, key, snap_seq, Some(&self.block_cache))? {
+                 return Ok(self.finish_get(
+                     entry_to_option(entry),
+                     self.metrics.thread_sst_probes() - before,
+                 ));
+             }
+         }
+-        for level in st.levels.iter().skip(1) {
+-            for reader in level {
+-                if let Some(entry) = reader.get(&self.fs, key, snap_seq)? {
++        for level in ver.levels.iter().skip(1) {
++            let idx = level.partition_point(|r| r.meta.max_key.as_slice() < key);
++            if idx < level.len() && level[idx].meta.min_key.as_slice() <= key {
++                if let Some(entry) =
++                    level[idx].get_cached(&self.fs, key, snap_seq, Some(&self.block_cache))?
++                {
+                     return Ok(self.finish_get(
+                         entry_to_option(entry),
+                         self.metrics.thread_sst_probes() - before,
+@@ -243,72 +421,43 @@ impl LsmInner {
+         if start >= end {
+             return Ok(Vec::new());
+         }
+-        let st = self.state.lock();
+-        let snap_seq = snapshot_seq.unwrap_or(st.last_seq);
+-        let mut all = st.active_mem.scan_entries(start, end, snap_seq);
+-        for level in &st.levels {
+-            for reader in level {
+-                all.extend(reader.scan_entries(&self.fs, start, end, snap_seq)?);
+-            }
+-        }
+-        Ok(resolve_visible_scan(all))
+-    }
+-
+-    fn flush_locked(&self, st: &mut EngineState) -> Result<()> {
+-        if st.active_mem.is_empty() {
+-            return Ok(());
++        let (snap_seq, active, imms, ver) = {
++            let st = self.state.lock();
++            let snap_seq = snapshot_seq.unwrap_or(st.last_seq);
++            let imms: Vec<Arc<MemTable>> =
++                st.immutables.iter().map(|(_, m)| Arc::clone(m)).collect();
++            (
++                snap_seq,
++                Arc::clone(&st.active_mem),
++                imms,
++                Arc::clone(&st.version),
++            )
++        };
++        let mut all = active.scan_entries(start, end, snap_seq);
++        for imm in &imms {
++            all.extend(imm.scan_entries(start, end, snap_seq));
+         }
+-        let sst_id = st.next_sst_id;
+-        st.next_sst_id += 1;
+-        let meta = SstableBuilder::build_and_sync(
+-            &self.fs,
+-            sst_id,
+-            0,
+-            &st.active_mem.iter_all(),
+-            &self.config,
+-        )?;
+-        self.metrics.record_flush_bytes(meta.file_size);
+-        st.levels[0].push(Arc::new(SstableReader::open(&self.fs, meta)?));
+-        let old_wal = st.active_wal_id;
+-        st.active_wal_id = st.next_wal_id;
+-        st.next_wal_id += 1;
+-        st.min_wal_id = st.active_wal_id;
+-        st.active_mem.clear();
+-        self.commit_manifest_locked(st)?;
+-        let _ = self.fs.remove_file(&wal_filename(old_wal));
+-        Ok(())
+-    }
+-
+-    fn compact_locked(&self, st: &mut EngineState) -> Result<()> {
+-        let snaps: Vec<SeqNo> = st.active_snapshots.values().copied().collect();
+-        if let Some(out) =
+-            run_full_compaction(&self.fs, &st.levels, &snaps, st.next_sst_id, &self.config)?
+-        {
+-            st.levels = out.new_levels;
+-            st.next_sst_id = out.next_sst_id;
+-            self.metrics.record_compaction_bytes(out.bytes_written);
+-            self.metrics.record_compaction_run();
+-            self.commit_manifest_locked(st)?;
+-            for old_id in out.retired_ids {
+-                let _ = self.fs.remove_file(&sstable_filename(old_id));
++        for level in &ver.levels {
++            for r in level {
++                all.extend(r.scan_entries(&self.fs, start, end, snap_seq)?);
+             }
+         }
+-        Ok(())
++        Ok(resolve_visible_scan(all))
+     }
++}
+ 
+-    fn commit_manifest_locked(&self, st: &EngineState) -> Result<()> {
+-        ManifestState {
+-            next_sst_id: st.next_sst_id,
+-            next_wal_id: st.next_wal_id,
+-            min_wal_id: st.min_wal_id,
+-            last_seq: st.last_seq,
+-            levels: st
+-                .levels
+-                .iter()
+-                .map(|l| l.iter().map(|r| r.meta.clone()).collect())
+-                .collect(),
+-        }
+-        .commit(&self.fs)
++fn snapshot_manifest(st: &EngineState) -> ManifestState {
++    ManifestState {
++        next_sst_id: st.next_sst_id,
++        next_wal_id: st.next_wal_id,
++        min_wal_id: st.min_wal_id,
++        last_seq: st.last_seq,
++        levels: st
++            .version
++            .levels
++            .iter()
++            .map(|l| l.iter().map(|r| r.meta.clone()).collect())
++            .collect(),
+     }
+ }
+ 
+diff --git a/src/memtable.rs b/src/memtable.rs
+index 1cb2596..7793aa8 100644
+--- a/src/memtable.rs
++++ b/src/memtable.rs
+@@ -27,6 +27,12 @@ impl MemTable {
+             .insert((entry.key, Reverse(entry.seq)), (entry.kind, entry.value));
+     }
+ 
++    pub fn insert_batch(&mut self, entries: &[InternalEntry]) {
++        for entry in entries {
++            self.insert(entry.clone());
++        }
++    }
++
+     pub fn get(&self, key: &[u8], snapshot_seq: SeqNo) -> Option<InternalEntry> {
+         let start = (key.to_vec(), Reverse(snapshot_seq));
+         let end = (key.to_vec(), Reverse(0));
+diff --git a/src/sstable.rs b/src/sstable.rs
+index 6195714..972ea2a 100644
+--- a/src/sstable.rs
++++ b/src/sstable.rs
+@@ -1,13 +1,16 @@
+ // SPDX-License-Identifier: MIT
+-//! Immutable sorted string table (SSTable).
+-//! Baseline writes empty filter blocks and probes data blocks without Bloom filtering.
++//! Immutable SSTable with persisted Bloom filters (indexing live keys + tombstones),
++//! bounded block cache with invalidation, and RAII obsolete-file retirement.
+ 
+ use std::cmp::Ordering;
++use std::collections::{HashMap, VecDeque};
++use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
++use std::sync::{Arc, Mutex};
+ 
+ use crate::clock::TICKS_SST_ENTRY;
+ use crate::codec::{
+     decode_data_block, decode_footer, decode_index_block, encode_data_block, encode_footer,
+-    encode_index_block, FOOTER_LEN,
++    encode_index_block, verify_trailing_crc32, FOOTER_LEN,
+ };
+ pub use crate::codec::{BlockHandle, SstableMeta, SST_MAGIC};
+ use crate::durable_fs::{DurableFs, FileKind};
+@@ -19,16 +22,175 @@ pub fn sstable_filename(id: u64) -> String {
+     format!("sst_{id:06}.sst")
+ }
+ 
++/// Double-hashed per-SSTable Bloom filter indexing BOTH live keys and tombstones.
++#[derive(Debug, Clone)]
++pub struct BloomFilter {
++    num_bits: u32,
++    num_hashes: u32,
++    bits: Vec<u8>,
++}
++
++impl BloomFilter {
++    pub fn build(entries: &[InternalEntry], bits_per_key: usize) -> Self {
++        let mut keys: Vec<&[u8]> = Vec::new();
++        for e in entries {
++            if keys.last().copied() != Some(e.key.as_slice()) {
++                keys.push(&e.key);
++            }
++        }
++        let bpk = bits_per_key.max(10);
++        let num_bits = (keys.len() * bpk).max(64) as u32;
++        let num_hashes = ((bpk as f64 * std::f64::consts::LN_2).round() as u32).clamp(3, 12);
++        let mut filter = Self {
++            num_bits,
++            num_hashes,
++            bits: vec![0u8; (num_bits as usize).div_ceil(8)],
++        };
++        for key in keys {
++            filter.insert(key);
++        }
++        filter
++    }
++
++    fn hashes(key: &[u8]) -> (u32, u32) {
++        let h1 = crc32fast::hash(key);
++        let mut h = crc32fast::Hasher::new();
++        h.update(&[0xA5, 0x5A, 0x9E, 0x37]);
++        h.update(key);
++        (h1, h.finalize() | 1)
++    }
++
++    fn insert(&mut self, key: &[u8]) {
++        let (h1, h2) = Self::hashes(key);
++        for i in 0..self.num_hashes {
++            let bit = (h1.wrapping_add(i.wrapping_mul(h2)) % self.num_bits) as usize;
++            self.bits[bit / 8] |= 1u8 << (bit % 8);
++        }
++    }
++
++    pub fn may_contain(&self, key: &[u8]) -> bool {
++        let (h1, h2) = Self::hashes(key);
++        for i in 0..self.num_hashes {
++            let bit = (h1.wrapping_add(i.wrapping_mul(h2)) % self.num_bits) as usize;
++            if (self.bits[bit / 8] & (1u8 << (bit % 8))) == 0 {
++                return false;
++            }
++        }
++        true
++    }
++
++    pub fn encode(&self) -> Vec<u8> {
++        let mut body = Vec::with_capacity(12 + self.bits.len());
++        body.extend_from_slice(&self.num_bits.to_le_bytes());
++        body.extend_from_slice(&self.num_hashes.to_le_bytes());
++        body.extend_from_slice(&self.bits);
++        let crc = crc32fast::hash(&body);
++        body.extend_from_slice(&crc.to_le_bytes());
++        body
++    }
++
++    pub fn decode(raw: &[u8]) -> Result<Self> {
++        let body = verify_trailing_crc32(raw, "bloom block")?;
++        if body.len() < 8 {
++            return Err(LsmError::Corruption("bloom block header truncated".into()));
++        }
++        let num_bits = u32::from_le_bytes(body[0..4].try_into().unwrap());
++        let num_hashes = u32::from_le_bytes(body[4..8].try_into().unwrap());
++        let bits = body[8..].to_vec();
++        if bits.len() < (num_bits as usize).div_ceil(8) {
++            return Err(LsmError::Corruption("bloom bitset truncated".into()));
++        }
++        Ok(Self {
++            num_bits,
++            num_hashes,
++            bits,
++        })
++    }
++}
++
++struct CacheInner {
++    map: HashMap<(u64, u64), Arc<Vec<InternalEntry>>>,
++    order: VecDeque<(u64, u64)>,
++}
++
++/// Bounded SSTable block cache supporting per-SSTable invalidation on compaction.
++pub struct BlockCache {
++    capacity: usize,
++    inner: Mutex<CacheInner>,
++}
++
++impl BlockCache {
++    pub fn new(capacity: usize) -> Self {
++        Self {
++            capacity,
++            inner: Mutex::new(CacheInner {
++                map: HashMap::with_capacity(capacity),
++                order: VecDeque::with_capacity(capacity),
++            }),
++        }
++    }
++
++    pub fn get(&self, sst_id: u64, offset: u64) -> Option<Arc<Vec<InternalEntry>>> {
++        if self.capacity == 0 {
++            return None;
++        }
++        self.inner
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .map
++            .get(&(sst_id, offset))
++            .cloned()
++    }
++
++    pub fn insert(&self, sst_id: u64, offset: u64, block: Arc<Vec<InternalEntry>>) {
++        if self.capacity == 0 {
++            return;
++        }
++        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
++        let key = (sst_id, offset);
++        if g.map.contains_key(&key) {
++            return;
++        }
++        while g.map.len() >= self.capacity {
++            if let Some(evict) = g.order.pop_front() {
++                g.map.remove(&evict);
++            } else {
++                break;
++            }
++        }
++        g.map.insert(key, block);
++        g.order.push_back(key);
++    }
++
++    pub fn invalidate_sstable(&self, sst_id: u64) {
++        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
++        g.map.retain(|&(id, _), _| id != sst_id);
++        g.order.retain(|&(id, _)| id != sst_id);
++    }
++
++    pub fn len(&self) -> usize {
++        self.inner
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .map
++            .len()
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.len() == 0
++    }
++}
++
+ pub struct SstableBuilder;
+ 
+ impl SstableBuilder {
+-    /// Writes sorted `(key ASC, seq DESC)` entries to a new SSTable and fsyncs it.
++    /// Writes sorted `(key ASC, seq DESC)` entries + Bloom filter to disk and fsyncs.
+     pub fn build_and_sync(
+         fs: &DurableFs,
+         id: u64,
+         level: usize,
+         entries: &[InternalEntry],
+-        _config: &LsmConfig,
++        config: &LsmConfig,
+     ) -> Result<SstableMeta> {
+         if entries.is_empty() {
+             return Err(LsmError::InvalidState("cannot build empty sstable".into()));
+@@ -76,11 +238,14 @@ impl SstableBuilder {
+         file_buf.extend_from_slice(&idx_bytes);
+ 
+         let filter_offset = file_buf.len() as u64;
++        let bloom_bytes = BloomFilter::build(entries, config.bloom_bits_per_key).encode();
++        file_buf.extend_from_slice(&bloom_bytes);
++
+         let footer = encode_footer(
+             index_offset,
+             idx_bytes.len() as u32,
+             filter_offset,
+-            0,
++            bloom_bytes.len() as u32,
+             entries.len() as u64,
+             min_seq,
+         );
+@@ -106,41 +271,120 @@ impl SstableBuilder {
+     }
+ }
+ 
+-#[derive(Debug, Clone)]
+ pub struct SstableReader {
+     pub meta: SstableMeta,
+     index: Vec<BlockHandle>,
++    bloom: Option<BloomFilter>,
++    fs_drop: Option<Arc<DurableFs>>,
++    obsolete: AtomicBool,
++}
++
++impl Drop for SstableReader {
++    fn drop(&mut self) {
++        if self.obsolete.load(AtomicOrdering::Acquire) {
++            if let Some(fs) = &self.fs_drop {
++                let _ = fs.remove_file(&sstable_filename(self.meta.id));
++            }
++        }
++    }
+ }
+ 
+ impl SstableReader {
+     pub fn open(fs: &DurableFs, meta: SstableMeta) -> Result<Self> {
++        Self::open_inner(fs, None, meta)
++    }
++
++    pub fn open_pinned(fs: &Arc<DurableFs>, meta: SstableMeta) -> Result<Self> {
++        Self::open_inner(fs, Some(Arc::clone(fs)), meta)
++    }
++
++    fn open_inner(
++        fs: &DurableFs,
++        fs_drop: Option<Arc<DurableFs>>,
++        meta: SstableMeta,
++    ) -> Result<Self> {
+         let rel = sstable_filename(meta.id);
+         let file_len = fs.file_len(&rel)?;
+         if file_len < FOOTER_LEN as u64 {
+             return Err(LsmError::Corruption(format!("sstable too small: {rel}")));
+         }
+         let footer = fs.read_sstable_meta(&rel, file_len - FOOTER_LEN as u64, FOOTER_LEN)?;
+-        let (index_offset, index_len, _, _) = decode_footer(&footer)?;
+-        let idx_bytes = fs.read_sstable_meta(&rel, index_offset, index_len as usize)?;
+-        let index = decode_index_block(&idx_bytes)?;
+-        Ok(Self { meta, index })
++        let (idx_off, idx_len, flt_off, flt_len) = decode_footer(&footer)?;
++        let index = decode_index_block(&fs.read_sstable_meta(&rel, idx_off, idx_len as usize)?)?;
++        let bloom = if flt_len > 0 {
++            Some(BloomFilter::decode(&fs.read_sstable_meta(
++                &rel,
++                flt_off,
++                flt_len as usize,
++            )?)?)
++        } else {
++            None
++        };
++        Ok(Self {
++            meta,
++            index,
++            bloom,
++            fs_drop,
++            obsolete: AtomicBool::new(false),
++        })
++    }
++
++    pub fn with_level(&self, new_level: usize) -> Self {
++        let mut meta = self.meta.clone();
++        meta.level = new_level;
++        Self {
++            meta,
++            index: self.index.clone(),
++            bloom: self.bloom.clone(),
++            fs_drop: self.fs_drop.clone(),
++            obsolete: AtomicBool::new(false),
++        }
++    }
++
++    pub fn mark_obsolete(&self) {
++        self.obsolete.store(true, AtomicOrdering::Release);
+     }
+ 
+-    /// Baseline point lookup: probes disk without Bloom filter or fence pruning.
+     pub fn get(
+         &self,
+         fs: &DurableFs,
+         key: &[u8],
+         snapshot_seq: SeqNo,
+     ) -> Result<Option<InternalEntry>> {
+-        if self.index.is_empty() {
++        self.get_cached(fs, key, snapshot_seq, None)
++    }
++
++    pub fn get_cached(
++        &self,
++        fs: &DurableFs,
++        key: &[u8],
++        snapshot_seq: SeqNo,
++        cache: Option<&BlockCache>,
++    ) -> Result<Option<InternalEntry>> {
++        if self.index.is_empty()
++            || !self.meta.overlaps_key(key)
++            || self.bloom.as_ref().is_some_and(|b| !b.may_contain(key))
++        {
+             return Ok(None);
+         }
+-        let idx = self.find_candidate_block(key).unwrap_or(0);
+-        for entry in self.read_block(fs, &self.index[idx])? {
++        let Some(idx) = self.find_candidate_block(key) else {
++            return Ok(None);
++        };
++        let handle = &self.index[idx];
++        let entries = match cache.and_then(|c| c.get(self.meta.id, handle.offset)) {
++            Some(hit) => hit,
++            None => {
++                let loaded = Arc::new(self.read_block(fs, handle)?);
++                if let Some(c) = cache {
++                    c.insert(self.meta.id, handle.offset, Arc::clone(&loaded));
++                }
++                loaded
++            }
++        };
++        for entry in entries.iter() {
+             match entry.key.as_slice().cmp(key) {
+                 Ordering::Less => continue,
+-                Ordering::Equal if entry.seq <= snapshot_seq => return Ok(Some(entry)),
++                Ordering::Equal if entry.seq <= snapshot_seq => return Ok(Some(entry.clone())),
+                 Ordering::Equal => continue,
+                 Ordering::Greater => break,
+             }
+diff --git a/src/wal.rs b/src/wal.rs
+index 3a91275..bad18e5 100644
+--- a/src/wal.rs
++++ b/src/wal.rs
+@@ -1,13 +1,20 @@
+ // SPDX-License-Identifier: MIT
+-//! CRC32-framed write-ahead log (baseline: per-write synchronous fsync).
++//! CRC32-framed write-ahead log with leader-follower group-commit batching.
++
++use std::collections::VecDeque;
++use std::sync::{Arc, Condvar, Mutex};
++use std::time::{Duration, Instant};
+ 
+ use crate::codec::{push_bytes, Cursor};
+ use crate::durable_fs::{DurableFs, FileKind};
+-use crate::{EntryKind, InternalEntry, LsmError, Result};
++use crate::{EntryKind, InternalEntry, LsmError, Result, SeqNo};
+ 
+ pub const WAL_MAGIC: u32 = 0x4E57_414C; // "NWAL"
+ const WAL_HEADER_LEN: usize = 12;
+ 
++pub type RawWriteOp = (Vec<u8>, EntryKind, Vec<u8>);
++type TicketDone = Arc<(Mutex<Option<Result<SeqNo>>>, Condvar)>;
++
+ pub fn wal_filename(wal_id: u64) -> String {
+     format!("wal_{wal_id:06}.log")
+ }
+@@ -86,7 +93,6 @@ fn decode_payload(payload: &[u8]) -> Result<InternalEntry> {
+     })
+ }
+ 
+-/// Baseline synchronous WAL writer issuing one fsync per acknowledged write.
+ pub struct WalWriter;
+ 
+ impl WalWriter {
+@@ -95,14 +101,150 @@ impl WalWriter {
+         wal_id: u64,
+         entry: &InternalEntry,
+     ) -> Result<()> {
++        Self::append_batch_and_sync(fs, wal_id, std::slice::from_ref(entry))
++    }
++
++    pub fn append_batch_and_sync(
++        fs: &DurableFs,
++        wal_id: u64,
++        entries: &[InternalEntry],
++    ) -> Result<()> {
++        if entries.is_empty() {
++            return Ok(());
++        }
+         let rel = wal_filename(wal_id);
+-        let mut buf = Vec::with_capacity(WAL_HEADER_LEN + entry.approx_size());
+-        encode_wal_entry(entry, &mut buf);
++        let cap: usize = entries
++            .iter()
++            .map(|e| WAL_HEADER_LEN + e.approx_size())
++            .sum();
++        let mut buf = Vec::with_capacity(cap);
++        for entry in entries {
++            encode_wal_entry(entry, &mut buf);
++        }
+         fs.append(&rel, FileKind::Wal, &buf)?;
+         fs.sync_file(&rel, FileKind::Wal)
+     }
+ }
+ 
++struct WriteTicket {
++    ops: Vec<RawWriteOp>,
++    done: TicketDone,
++}
++
++#[derive(Default)]
++struct QueueState {
++    pending: VecDeque<WriteTicket>,
++    leader_active: bool,
++}
++
++/// Leader-follower group-commit coordinator; acks strictly after batch fsync.
++#[derive(Default)]
++pub struct GroupCommitWal {
++    queue: Mutex<QueueState>,
++    leader_cv: Condvar,
++}
++
++impl GroupCommitWal {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    pub fn submit<F>(
++        &self,
++        ops: Vec<RawWriteOp>,
++        max_batch: usize,
++        delay_us: u64,
++        mut commit_batch: F,
++    ) -> Result<SeqNo>
++    where
++        F: FnMut(&[Vec<RawWriteOp>]) -> Result<Vec<SeqNo>>,
++    {
++        let target = max_batch.max(1);
++        let done: TicketDone = Arc::new((Mutex::new(None), Condvar::new()));
++        let is_leader = {
++            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
++            q.pending.push_back(WriteTicket {
++                ops,
++                done: Arc::clone(&done),
++            });
++            if !q.leader_active {
++                q.leader_active = true;
++                true
++            } else {
++                if q.pending.len() >= target {
++                    self.leader_cv.notify_one();
++                }
++                false
++            }
++        };
++
++        if is_leader {
++            self.run_leader(target, delay_us, &mut commit_batch);
++        }
++
++        let (lock, cv) = &*done;
++        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
++        while slot.is_none() {
++            slot = cv.wait(slot).unwrap_or_else(|e| e.into_inner());
++        }
++        slot.take().unwrap()
++    }
++
++    fn run_leader<F>(&self, target: usize, delay_us: u64, commit_batch: &mut F)
++    where
++        F: FnMut(&[Vec<RawWriteOp>]) -> Result<Vec<SeqNo>>,
++    {
++        loop {
++            let batch = {
++                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
++                if q.pending.is_empty() {
++                    q.leader_active = false;
++                    return;
++                }
++                if delay_us > 0 && target > 1 && q.pending.len() < target {
++                    let deadline = Instant::now() + Duration::from_micros(delay_us);
++                    while q.pending.len() < target {
++                        let now = Instant::now();
++                        if now >= deadline {
++                            break;
++                        }
++                        let (g, to) = self
++                            .leader_cv
++                            .wait_timeout(q, deadline - now)
++                            .unwrap_or_else(|e| e.into_inner());
++                        q = g;
++                        if to.timed_out() {
++                            break;
++                        }
++                    }
++                }
++                let n = q.pending.len().min(target);
++                q.pending.drain(..n).collect::<Vec<_>>()
++            };
++
++            let groups: Vec<Vec<RawWriteOp>> = batch.iter().map(|t| t.ops.clone()).collect();
++            match commit_batch(&groups) {
++                Ok(seqs) => {
++                    for (t, seq) in batch.into_iter().zip(seqs) {
++                        finish_ticket(&t.done, Ok(seq));
++                    }
++                }
++                Err(err) => {
++                    for t in batch {
++                        finish_ticket(&t.done, Err(err.clone()));
++                    }
++                }
++            }
++        }
++    }
++}
++
++fn finish_ticket(done: &TicketDone, res: Result<SeqNo>) {
++    let (lock, cv) = &**done;
++    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
++    cv.notify_one();
++}
++
+ /// Replays all WAL segments with `id >= min_wal_id`, truncating any torn CRC32 tail.
+ pub fn recover_wal_segments(fs: &DurableFs, min_wal_id: u64) -> Result<(Vec<InternalEntry>, u64)> {
+     let mut wal_ids: Vec<u64> = fs

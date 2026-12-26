@@ -1,0 +1,10 @@
+[package]
+name = "nodenza_lsm_eval_harness"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Hidden evaluation integration tests for nodenza_lsm"
+
+[dependencies]
+nodenza_lsm = { path = "/workspace" }
+crc32fast = "=1.4.2"

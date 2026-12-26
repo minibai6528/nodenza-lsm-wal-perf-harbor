@@ -1,0 +1,13 @@
+[package]
+name = "nodenza_lsm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room LSM-tree storage engine benchmark workspace"
+
+[dependencies]
+crc32fast = "=1.4.2"
+
+[profile.release]
+opt-level = 3
+debug = false

@@ -1,0 +1,28 @@
+task_id: nodenza_lsm_wal_perf_22915
+name: nodenza_lsm_wal_perf_harbor
+domain: distributed-storage
+category: performance-optimization
+difficulty: expert
+author: NodenzaSolver <dev@nodenza.me>
+license: MIT
+instruction_path: instruction.md
+dockerfile: environment/Dockerfile
+workspace_dir: /workspace
+solution_script: solution/solve.sh
+test_entrypoint: tests/test_outputs.py
+rubric_grader: rubric/grade_rubric.py
+resources:
+  cpus: 2
+  memory: 4g
+  network: none
+  timeout_sec: 300
+edit_scope_whitelist:
+  - src/lsm.rs
+  - src/memtable.rs
+  - src/sstable.rs
+  - src/compaction.rs
+  - src/wal.rs
+  - src/manifest.rs
+deterministic_seed: 922915
+benchmark_ops: 40000
+benchmark_zipf: 0.9

@@ -1,0 +1,60 @@
+version: "1.0"
+task_id: nodenza_lsm_wal_perf_22915
+max_score: 100
+pillars:
+  - id: code_quality
+    name: Code Quality
+    weight: 30
+    checks:
+      - id: clippy_zero_warnings
+        name: "cargo clippy --all-targets --offline -- -D warnings passes"
+        points: 8
+      - id: no_unsafe_outside_wal
+        name: "Zero unsafe blocks/functions outside src/wal.rs"
+        points: 6
+      - id: budget_sstable_probes_per_miss
+        name: "sstable_probes_per_miss <= 1.2 (live & cold reopen) over 2 runs"
+        points: 4
+      - id: budget_compaction_write_amp
+        name: "compaction_write_amp <= 1.8 with active compaction over 2 runs"
+        points: 4
+      - id: budget_wal_fsyncs_per_ack
+        name: "0 < wal_fsyncs_per_ack <= 0.1 over 2 runs"
+        points: 4
+      - id: budget_p99_lock_hold_ticks
+        name: "p99_lock_hold_ticks >= 5x reduction vs baseline (<= 11) over 2 runs"
+        points: 4
+
+  - id: test_quality
+    name: Test Quality
+    weight: 30
+    checks:
+      - id: suite_run_1
+        name: "24 crash/snapshot/range/tombstone/concurrency tests pass (Run 1)"
+        points: 15
+      - id: suite_run_2_and_determinism
+        name: "24 tests pass (Run 2) + 2-run benchmark counter determinism"
+        points: 15
+
+  - id: edit_scope
+    name: Edit Scope
+    weight: 20
+    checks:
+      - id: whitelist_only_nonempty
+        name: "git diff strictly within the 6 allowed src/*.rs files and non-empty"
+        points: 20
+        allowed_paths:
+          - src/lsm.rs
+          - src/memtable.rs
+          - src/sstable.rs
+          - src/compaction.rs
+          - src/wal.rs
+          - src/manifest.rs
+
+  - id: code_style
+    name: Code Style
+    weight: 20
+    checks:
+      - id: rustfmt_clean
+        name: "cargo fmt --check passes cleanly"
+        points: 20

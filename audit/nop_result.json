@@ -1,0 +1,162 @@
+{
+  "mode": "nop",
+  "pytest_exit_code": 1,
+  "pytest_summary": [
+    "E   assert 1.0 <= 0.1",
+    "______________________ test_budget_04_p99_lock_hold_ticks ______________________",
+    "/tests/test_outputs.py:116: in test_budget_04_p99_lock_hold_ticks",
+    "    assert p99 <= BUDGET_MAX_P99_LOCK_TICKS, (",
+    "E   AssertionError: Run 1: p99_lock_hold_ticks=58 > 11 (must achieve >=5x reduction vs baseline 58 ticks)",
+    "E   assert 58 <= 11",
+    "=========================== short test summary info ============================",
+    "FAILED ../tests/test_outputs.py::test_budget_01_sstable_probes_per_miss - Ass...",
+    "FAILED ../tests/test_outputs.py::test_budget_02_compaction_write_amp - Assert...",
+    "FAILED ../tests/test_outputs.py::test_budget_03_wal_fsyncs_per_ack - Assertio...",
+    "FAILED ../tests/test_outputs.py::test_budget_04_p99_lock_hold_ticks - Asserti...",
+    "=================== 4 failed, 24 passed in 80.51s (0:01:20) ===================="
+  ],
+  "rubric": {
+    "benchmark_runs": [
+      {
+        "acked_writes_total": 12000,
+        "block_cache_len": 0,
+        "compaction_bytes_written": 7399723,
+        "compaction_runs": 14,
+        "compaction_write_amp": 6.619192,
+        "flush_bytes_written": 1316866,
+        "level_counts": [
+          0,
+          14,
+          0
+        ],
+        "lock_acquisitions_total": 40002,
+        "manifest_fsyncs_total": 70,
+        "max_lock_hold_ticks": 8712,
+        "ops": 40000,
+        "p50_lock_hold_ticks": 56,
+        "p99_lock_hold_ticks": 58,
+        "point_gets_total": 26000,
+        "point_hits_total": 7527,
+        "point_misses_total": 18473,
+        "reopen_live_checked": 354,
+        "reopen_sstable_block_reads_total": 30788,
+        "reopen_sstable_probes_per_hit": 7.045198,
+        "reopen_sstable_probes_per_miss": 14.0,
+        "seed": 922915,
+        "sst_fsyncs_total": 209,
+        "sstable_block_reads_total": 279342,
+        "sstable_count": 14,
+        "sstable_probes_on_hit": 17301,
+        "sstable_probes_on_miss": 257362,
+        "sstable_probes_per_hit": 2.298525,
+        "sstable_probes_per_miss": 13.931792,
+        "sstable_probes_total": 274663,
+        "threads": 16,
+        "virtual_ticks_total": 1943446,
+        "wal_bytes_written": 1460577,
+        "wal_fsyncs_per_ack": 1.0,
+        "wal_fsyncs_total": 12000,
+        "zipf": 0.9
+      },
+      {
+        "acked_writes_total": 12000,
+        "block_cache_len": 0,
+        "compaction_bytes_written": 7399608,
+        "compaction_runs": 14,
+        "compaction_write_amp": 6.617633,
+        "flush_bytes_written": 1317211,
+        "level_counts": [
+          0,
+          14,
+          0
+        ],
+        "lock_acquisitions_total": 40002,
+        "manifest_fsyncs_total": 70,
+        "max_lock_hold_ticks": 8712,
+        "ops": 40000,
+        "p50_lock_hold_ticks": 56,
+        "p99_lock_hold_ticks": 58,
+        "point_gets_total": 26000,
+        "point_hits_total": 7527,
+        "point_misses_total": 18473,
+        "reopen_live_checked": 354,
+        "reopen_sstable_block_reads_total": 30786,
+        "reopen_sstable_probes_per_hit": 7.039548,
+        "reopen_sstable_probes_per_miss": 14.0,
+        "seed": 922915,
+        "sst_fsyncs_total": 209,
+        "sstable_block_reads_total": 279370,
+        "sstable_count": 14,
+        "sstable_probes_on_hit": 17281,
+        "sstable_probes_on_miss": 257432,
+        "sstable_probes_per_hit": 2.295868,
+        "sstable_probes_per_miss": 13.935582,
+        "sstable_probes_total": 274713,
+        "threads": 16,
+        "virtual_ticks_total": 1943568,
+        "wal_bytes_written": 1460577,
+        "wal_fsyncs_per_ack": 1.0,
+        "wal_fsyncs_total": 12000,
+        "zipf": 0.9
+      }
+    ],
+    "blocked": false,
+    "blocking_override_score": 0,
+    "budgets": {
+      "durability_counters_ok": true,
+      "instrumentation_ok": true,
+      "lock_hold": false,
+      "probes": false,
+      "reproducible": true,
+      "wal_fsyncs": false,
+      "write_amp": false
+    },
+    "final_score": 64.0,
+    "max_score": 100,
+    "pillars": {
+      "code_quality": {
+        "items": {
+          "budget_compaction_write_amp": 0,
+          "budget_p99_lock_hold_ticks": 0,
+          "budget_sstable_probes_per_miss": 0,
+          "budget_wal_fsyncs_per_ack": 0,
+          "clippy_zero_warnings": 8,
+          "no_unsafe_outside_wal": 6
+        },
+        "max": 30,
+        "score": 14
+      },
+      "code_style": {
+        "max": 20,
+        "rustfmt_clean": true,
+        "score": 20
+      },
+      "edit_scope": {
+        "changed_files": [],
+        "disallowed_files": [],
+        "max": 20,
+        "non_empty": false,
+        "score": 0
+      },
+      "test_quality": {
+        "expected": 24,
+        "max": 30,
+        "reproducible": true,
+        "run1_passed": 24,
+        "run2_passed": 24,
+        "score": 30.0
+      }
+    },
+    "raw_score": 64.0,
+    "status": "FAIL",
+    "suite_run1_failed": [],
+    "suite_run2_failed": [],
+    "task_id": "nodenza_lsm_wal_perf_22915",
+    "triggered_blockers": [],
+    "unsafe_check": {
+      "passed": true,
+      "violations": []
+    }
+  },
+  "rubric_exit_code": 1
+}

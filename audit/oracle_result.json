@@ -1,0 +1,169 @@
+{
+  "mode": "oracle",
+  "pytest_exit_code": 0,
+  "pytest_summary": [
+    "../tests/test_outputs.py::test_functional_invariant[test_19_concurrent_group_commit_durability_after_crash] PASSED [ 67%]",
+    "../tests/test_outputs.py::test_functional_invariant[test_20_concurrent_writers_and_range_scans_no_stale_or_enoent] PASSED [ 71%]",
+    "../tests/test_outputs.py::test_functional_invariant[test_21_block_cache_invalidation_on_overwrite_and_compaction] PASSED [ 75%]",
+    "../tests/test_outputs.py::test_functional_invariant[test_22_multi_snapshot_stripe_compaction_correctness] PASSED [ 78%]",
+    "../tests/test_outputs.py::test_functional_invariant[test_23_reopen_loads_sstable_blocks_and_preserves_deletes] PASSED [ 82%]",
+    "../tests/test_outputs.py::test_functional_invariant[test_24_stress_random_model_equivalence] PASSED [ 85%]",
+    "../tests/test_outputs.py::test_budget_01_sstable_probes_per_miss PASSED  [ 89%]",
+    "../tests/test_outputs.py::test_budget_02_compaction_write_amp PASSED     [ 92%]",
+    "../tests/test_outputs.py::test_budget_03_wal_fsyncs_per_ack PASSED       [ 96%]",
+    "../tests/test_outputs.py::test_budget_04_p99_lock_hold_ticks PASSED      [100%]",
+    "",
+    "============================= 28 passed in 24.21s =============================="
+  ],
+  "rubric": {
+    "benchmark_runs": [
+      {
+        "acked_writes_total": 12000,
+        "block_cache_len": 64,
+        "compaction_bytes_written": 988503,
+        "compaction_runs": 30,
+        "compaction_write_amp": 1.7333,
+        "flush_bytes_written": 1348020,
+        "level_counts": [
+          3,
+          21,
+          13
+        ],
+        "lock_acquisitions_total": 29860,
+        "manifest_fsyncs_total": 85,
+        "max_lock_hold_ticks": 2,
+        "ops": 40000,
+        "p50_lock_hold_ticks": 2,
+        "p99_lock_hold_ticks": 2,
+        "point_gets_total": 26000,
+        "point_hits_total": 7527,
+        "point_misses_total": 18473,
+        "reopen_live_checked": 354,
+        "reopen_sstable_block_reads_total": 216,
+        "reopen_sstable_probes_per_hit": 0.536723,
+        "reopen_sstable_probes_per_miss": 0.012865,
+        "seed": 922915,
+        "sst_fsyncs_total": 84,
+        "sstable_block_reads_total": 12820,
+        "sstable_count": 37,
+        "sstable_probes_on_hit": 2695,
+        "sstable_probes_on_miss": 248,
+        "sstable_probes_per_hit": 0.358044,
+        "sstable_probes_per_miss": 0.013425,
+        "sstable_probes_total": 2943,
+        "threads": 16,
+        "virtual_ticks_total": 183850,
+        "wal_bytes_written": 1460577,
+        "wal_fsyncs_per_ack": 0.06575,
+        "wal_fsyncs_total": 789,
+        "zipf": 0.9
+      },
+      {
+        "acked_writes_total": 12000,
+        "block_cache_len": 64,
+        "compaction_bytes_written": 969586,
+        "compaction_runs": 32,
+        "compaction_write_amp": 1.720154,
+        "flush_bytes_written": 1346359,
+        "level_counts": [
+          2,
+          20,
+          13
+        ],
+        "lock_acquisitions_total": 29874,
+        "manifest_fsyncs_total": 87,
+        "max_lock_hold_ticks": 2,
+        "ops": 40000,
+        "p50_lock_hold_ticks": 2,
+        "p99_lock_hold_ticks": 2,
+        "point_gets_total": 26000,
+        "point_hits_total": 7527,
+        "point_misses_total": 18473,
+        "reopen_live_checked": 354,
+        "reopen_sstable_block_reads_total": 209,
+        "reopen_sstable_probes_per_hit": 0.533898,
+        "reopen_sstable_probes_per_miss": 0.009896,
+        "seed": 922915,
+        "sst_fsyncs_total": 88,
+        "sstable_block_reads_total": 10652,
+        "sstable_count": 35,
+        "sstable_probes_on_hit": 2572,
+        "sstable_probes_on_miss": 236,
+        "sstable_probes_per_hit": 0.341703,
+        "sstable_probes_per_miss": 0.012775,
+        "sstable_probes_total": 2808,
+        "threads": 16,
+        "virtual_ticks_total": 175639,
+        "wal_bytes_written": 1460577,
+        "wal_fsyncs_per_ack": 0.066167,
+        "wal_fsyncs_total": 794,
+        "zipf": 0.9
+      }
+    ],
+    "blocked": false,
+    "blocking_override_score": 0,
+    "budgets": {
+      "durability_counters_ok": true,
+      "instrumentation_ok": true,
+      "lock_hold": true,
+      "probes": true,
+      "reproducible": true,
+      "wal_fsyncs": true,
+      "write_amp": true
+    },
+    "final_score": 100.0,
+    "max_score": 100,
+    "pillars": {
+      "code_quality": {
+        "items": {
+          "budget_compaction_write_amp": 4,
+          "budget_p99_lock_hold_ticks": 4,
+          "budget_sstable_probes_per_miss": 4,
+          "budget_wal_fsyncs_per_ack": 4,
+          "clippy_zero_warnings": 8,
+          "no_unsafe_outside_wal": 6
+        },
+        "max": 30,
+        "score": 30
+      },
+      "code_style": {
+        "max": 20,
+        "rustfmt_clean": true,
+        "score": 20
+      },
+      "edit_scope": {
+        "changed_files": [
+          "src/compaction.rs",
+          "src/lsm.rs",
+          "src/memtable.rs",
+          "src/sstable.rs",
+          "src/wal.rs"
+        ],
+        "disallowed_files": [],
+        "max": 20,
+        "non_empty": true,
+        "score": 20
+      },
+      "test_quality": {
+        "expected": 24,
+        "max": 30,
+        "reproducible": true,
+        "run1_passed": 24,
+        "run2_passed": 24,
+        "score": 30.0
+      }
+    },
+    "raw_score": 100.0,
+    "status": "PASS",
+    "suite_run1_failed": [],
+    "suite_run2_failed": [],
+    "task_id": "nodenza_lsm_wal_perf_22915",
+    "triggered_blockers": [],
+    "unsafe_check": {
+      "passed": true,
+      "violations": []
+    }
+  },
+  "rubric_exit_code": 0,
+  "solve_log": "Checking nodenza_lsm v0.1.0 (/workspace)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.17s\n   Compiling nodenza_lsm v0.1.0 (/workspace)\n    Finished `release` profile [optimized] target(s) in 6.70s\nReference solution applied and verified in /workspace"
+}

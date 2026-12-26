@@ -1,0 +1,2 @@
+pytest==8.3.4  # SPDX: MIT
+PyYAML==6.0.2  # SPDX: MIT
